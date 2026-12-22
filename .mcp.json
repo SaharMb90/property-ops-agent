@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "property-ops": {
+      "command": "python",
+      "args": ["-m", "agent.mcp_server"],
+      "env": { "POA_TOKEN": "demo-analyst" }
+    }
+  }
+}
