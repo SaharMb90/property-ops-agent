@@ -12,6 +12,9 @@ MAX_STEPS = 5
 _NUM = re.compile(r"(?<![A-Za-z\d])\d[\d,]*(?:\.\d+)?")
 
 
+_LIST_MARKER = re.compile(r"^\s*\d+[.)]\s+", re.M)
+
+
 def _numbers(text: str) -> set[float]:
     return {float(m.replace(",", "")) for m in _NUM.findall(text)}
 
@@ -24,12 +27,13 @@ def ungrounded(answer: str, question: str, results: list[str]) -> list[float]:
     """
     source = _numbers(question) | {n for r in results for n in _numbers(r)}
     ok = {round(s, d) for s in source for d in (0, 1, 2)} | source
-    return sorted(n for n in _numbers(answer) if n not in ok)
+    return sorted(n for n in _numbers(_LIST_MARKER.sub("", answer)) if n not in ok)
 
 
 def ask(store: Store, user: User, planner, question: str) -> dict:
     messages, trace, results = [{"role": "user", "content": question}], [], []
     started = time.perf_counter()
+    withheld, bad = None, []
     answer, status = "I could not finish this within the step limit.", "step_limit"
     for _ in range(MAX_STEPS):
         content = planner.step(user, messages, tool_schemas(user))
@@ -39,6 +43,7 @@ def ask(store: Store, user: User, planner, question: str) -> dict:
             bad = ungrounded(answer, question, results)
             status = "ok"
             if bad:
+                withheld = answer
                 answer, status = "I withheld the answer because it contained figures I could not trace to the data.", "ungrounded"
             break
         messages.append({"role": "assistant", "content": content})
@@ -53,10 +58,13 @@ def ask(store: Store, user: User, planner, question: str) -> dict:
                 block |= {"content": str(e), "is_error": True}
                 outcome = "denied"
             except ValidationError as e:
-                block |= {"content": f"Invalid arguments: {e.errors()[0]['msg']}", "is_error": True}
+                block |= {"content": "Invalid arguments. " + "; ".join(
+                    f"{x['loc'][0] if x['loc'] else 'request'}: {x['msg']}" for x in e.errors()[:3]), "is_error": True}
                 outcome = "invalid"
             blocks.append(block)
-            trace.append({"tool": c["name"], "args": c["input"], "outcome": outcome})
+            trace.append({"tool": c["name"], "args": c["input"], "outcome": outcome}
+                         | ({"error": block["content"]} if outcome != "ok" else {}))
         messages.append({"role": "user", "content": blocks})
     return {"answer": answer, "status": status, "planner": planner.name, "trace": trace,
+            "untraced_figures": bad, "withheld": withheld,
             "ms": round((time.perf_counter() - started) * 1000)}

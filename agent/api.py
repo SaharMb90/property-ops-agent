@@ -63,7 +63,9 @@ def occupancy(property_id: Literal["P01", "P02", "P03", "P04", "P05"], user: Me)
 @app.post("/api/chat")
 def chat(body: Question, user: Me):
     try:
-        return ask(store, user, planner, body.question)
+        result = ask(store, user, planner, body.question)
+        result.pop("withheld")  # for the evaluation report only; never send it to the browser
+        return result
     except httpx.HTTPError:
         raise HTTPException(502, "The language model is unavailable")
 

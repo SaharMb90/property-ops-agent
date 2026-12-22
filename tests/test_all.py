@@ -95,12 +95,51 @@ def test_injection_in_arguments_is_rejected(store):
 
 def test_invented_figure_is_withheld(store):
     r = ask(store, EXEC, Script(call("portfolio_kpis"), text("Occupancy is 99.9%.")), "occupancy?")
+    assert r["untraced_figures"] == [99.9]
     assert r["status"] == "ungrounded" and "99.9" not in r["answer"]
 
 
 def test_grounding_accepts_rounding():
     assert ungrounded("about 1,235 or 1234.6", "", ['{"x": 1234.56}']) == []
     assert ungrounded("1300", "", ['{"x": 1234.56}']) == [1300]
+
+
+def test_numbered_list_is_not_an_invented_figure():
+    assert ungrounded("1. Maple Court: 95.5%\n2. Riverside Hall: 90%", "", ['{"a": 95.5, "b": 90}']) == []
+    assert ungrounded("1. Maple Court: 12%", "", ['{"a": 95.5}']) == [12]
+
+
+@pytest.mark.parametrize("blank", ["", "null", "None"])
+def test_blank_optional_argument_means_omitted(store, blank):
+    assert run_tool(store, ANALYST, "arrears", {"property_id": blank}) == run_tool(store, ANALYST, "arrears", {})
+    # it must not widen access or make a required argument optional
+    seen = run_tool(store, MANAGER, "portfolio_kpis", {"property_id": blank})["properties"]
+    assert {p["property_id"] for p in seen} == {"P03", "P05"}
+    with pytest.raises(ValueError):
+        run_tool(store, MANAGER, "draft_reminder", {"lease_id": blank})
+
+
+def test_property_can_be_a_name_a_list_or_a_list_as_text(store):
+    one = run_tool(store, ANALYST, "arrears", {"property_id": "P05", "limit": None})
+    assert run_tool(store, ANALYST, "arrears", {"property_id": "Harbour Storage"}) == one
+    both = run_tool(store, ANALYST, "portfolio_kpis", {"property_id": ["P01", "P05"]})
+    assert run_tool(store, ANALYST, "portfolio_kpis", {"property_id": "['P01', 'P05']"}) == both
+    assert [p["property_id"] for p in both["properties"]] == ["P01", "P05"]
+
+
+@pytest.mark.parametrize("sneaky", [["P03", "P01"], "['P03', 'P01']", "Maple Court", ["P03", "Maple Court"]])
+def test_flexible_property_never_widens_access(store, sneaky):
+    with pytest.raises(AccessDenied):
+        run_tool(store, MANAGER, "arrears", {"property_id": sneaky})
+
+
+def test_row_limit_is_capped(store):
+    assert len(run_tool(store, ANALYST, "arrears", {"limit": 1000})["leases"]) <= 50
+
+
+def test_prompt_names_what_the_role_cannot_do():
+    from agent.llm import system_prompt
+    assert "arrears (" in system_prompt(EXEC) and "arrears (" not in system_prompt(MANAGER)
 
 
 def test_loop_is_bounded(store):

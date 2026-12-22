@@ -4,37 +4,64 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 import duckdb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.build import DB
 from .access import AccessDenied, User
 
 PropertyId = Literal["P01", "P02", "P03", "P04", "P05"]
+PROPERTY_NAMES = {"maple court": "P01", "riverside hall": "P02", "campus north": "P03",
+                  "eastgate storage": "P04", "harbour storage": "P05"}
+WHICH = "Property name or id: " + ", ".join(f"{n.title()} = {i}" for n, i in PROPERTY_NAMES.items())
+MAX_ROWS = 50
+
+
+def _to_id(value):
+    return PROPERTY_NAMES.get(value.strip().lower(), value.strip()) if isinstance(value, str) else value
 
 
 class Args(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def tidy(cls, data):
+        """Accept the ways small models write a valid request. Permissions are checked later, on the result."""
+        if not isinstance(data, dict):
+            return data
+        # "", "null" and None all mean "left out"
+        data = {k: v for k, v in data.items()
+                if v is not None and not (isinstance(v, str) and v.strip().lower() in ("", "null", "none"))}
+        pid = data.get("property_id")
+        if isinstance(pid, str) and pid.strip().startswith("["):  # a list sent as text
+            pid = [p.strip(" '\"") for p in pid.strip(" []").split(",")]
+        if pid is not None:
+            data["property_id"] = [_to_id(p) for p in pid] if isinstance(pid, list) else _to_id(pid)
+        return data
+
+
+OneOrMany = Union[PropertyId, list[PropertyId], None]
+
 
 class KpiArgs(Args):
-    property_id: Optional[PropertyId] = Field(None, description="Omit for every property the user can see")
+    property_id: OneOrMany = Field(None, description=f"{WHICH}. Omit for every property the user can see")
 
 
 class TrendArgs(Args):
-    property_id: PropertyId
+    property_id: PropertyId = Field(description=WHICH)
 
 
 class ArrearsArgs(Args):
-    property_id: Optional[PropertyId] = None
+    property_id: OneOrMany = Field(None, description=f"{WHICH}. Omit for every property the user can see")
     min_months_behind: float = Field(1, ge=0, le=12)
-    limit: int = Field(10, ge=1, le=50)
+    limit: int = Field(10, ge=1, description=f"Rows to list, at most {MAX_ROWS}. Totals always cover every lease")
 
 
 class TicketArgs(Args):
-    property_id: Optional[PropertyId] = None
+    property_id: OneOrMany = Field(None, description=f"{WHICH}. Omit for every property the user can see")
 
 
 class ReminderArgs(Args):
@@ -42,8 +69,8 @@ class ReminderArgs(Args):
 
 
 SPECS: dict[str, tuple[type[Args], str]] = {
-    "portfolio_kpis": (KpiArgs, "Latest month occupancy, billed and collected rent per property."),
-    "occupancy_trend": (TrendArgs, "Monthly occupancy percentage for one property, Jan-Nov 2026."),
+    "portfolio_kpis": (KpiArgs, "CURRENT occupancy, billed and collected rent (latest month), per property and in total."),
+    "occupancy_trend": (TrendArgs, "HISTORY of occupancy by month for one property, Jan-Nov 2026. The current value is `latest`."),
     "arrears": (ArrearsArgs, "Leases with unpaid rent, largest balance first, plus totals."),
     "maintenance_backlog": (TicketArgs, "Open maintenance tickets per property, high priority count and oldest age."),
     "draft_reminder": (ReminderArgs, "Draft a rent reminder for one lease. It is queued for human approval, never sent."),
@@ -73,12 +100,13 @@ class Store:
             f.write(json.dumps(row) + "\n")
 
 
-def _scope(user: User, property_id: Optional[str]) -> list[str]:
+def _scope(user: User, property_id: Union[str, list[str], None]) -> list[str]:
     if property_id is None:
         return list(user.properties)
-    if property_id not in user.properties:
-        raise AccessDenied(f"{user.role} has no access to {property_id}")
-    return [property_id]
+    wanted = property_id if isinstance(property_id, list) else [property_id]
+    if forbidden := [p for p in wanted if p not in user.properties]:
+        raise AccessDenied(f"{user.role} has no access to {', '.join(forbidden)}")
+    return wanted
 
 
 def _mask(row: dict, user: User) -> dict:
@@ -103,7 +131,8 @@ def _kpis(s: Store, u: User, a: KpiArgs):
 def _trend(s: Store, u: User, a: TrendArgs):
     rows = s.query("""SELECT property, strftime(month,'%Y-%m') AS month, occupancy_pct FROM gold.property_month
         WHERE list_contains(?, property_id) ORDER BY month""", [_scope(u, a.property_id)])
-    return {"property": rows[0]["property"], "points": [{"month": r["month"], "occupancy_pct": r["occupancy_pct"]} for r in rows]}
+    return {"property": rows[0]["property"], "latest": {"month": rows[-1]["month"], "occupancy_pct": rows[-1]["occupancy_pct"]},
+            "points": [{"month": r["month"], "occupancy_pct": r["occupancy_pct"]} for r in rows]}
 
 
 def _arrears(s: Store, u: User, a: ArrearsArgs):
@@ -111,7 +140,7 @@ def _arrears(s: Store, u: User, a: ArrearsArgs):
     p = [_scope(u, a.property_id), a.min_months_behind]
     total = s.query(f"SELECT count(*) leases, round(coalesce(sum(balance),0),2) balance {where}", p)[0]
     rows = s.query(f"""SELECT lease_id, property, unit, tenant_name, tenant_email, balance, months_behind
-        {where} ORDER BY balance DESC, lease_id LIMIT ?""", p + [a.limit])
+        {where} ORDER BY balance DESC, lease_id LIMIT ?""", p + [min(a.limit, MAX_ROWS)])
     return {"total": total, "leases": [_mask(r, u) for r in rows]}
 
 
